@@ -18,7 +18,8 @@ defmodule Hotline.Types.Message do
     :document,
     :caption,
     :entities,
-    :reply_markup
+    :reply_markup,
+    extra: %{}
   ]
 
   @type t :: %__MODULE__{
@@ -34,7 +35,8 @@ defmodule Hotline.Types.Message do
           document: map() | nil,
           caption: String.t() | nil,
           entities: list() | nil,
-          reply_markup: map() | nil
+          reply_markup: map() | nil,
+          extra: Hotline.Type.extra()
         }
 
   def parse_nested(_map) do

@@ -7,21 +7,32 @@ defmodule Hotline.Type do
       defmodule Hotline.Types.User do
         use Hotline.Type
 
-        defstruct [:id, :is_bot, :first_name]
+        defstruct [:id, :is_bot, :first_name, extra: %{}]
 
         @type t :: %__MODULE__{
                 id: integer(),
                 is_bot: boolean(),
-                first_name: String.t()
+                first_name: String.t(),
+                extra: Hotline.Type.extra()
               }
       end
 
-  The `parse/1` function converts a raw map (with string keys) into the struct,
-  dropping unknown fields and applying nested type parsing via `parse_nested/1`.
+  The `parse/1` function converts a raw map (with string keys) into the struct
+  and applies nested type parsing via `parse_nested/1`. Keys the struct does not
+  declare are kept, with their original string keys and raw values, in the
+  `:extra` field, so fields added to the Bot API after this library was released
+  are still reachable (for example `update.extra["business_message"]`). No atoms
+  are created from payload keys.
+
+  Every module that uses `Hotline.Type` must declare an `extra: %{}` struct field;
+  compilation fails otherwise.
 
   Override `parse_nested/1` to return a map of `%{field_atom => parser_fn}` for
   fields that contain nested Hotline types.
   """
+
+  @typedoc "Unknown top-level keys of a parsed object, with string keys and raw values."
+  @type extra :: %{optional(String.t()) => term()}
 
   @callback parse(map() | nil) :: struct() | nil
   @callback parse_nested(map()) :: map()
@@ -34,31 +45,25 @@ defmodule Hotline.Type do
     end
   end
 
+  @doc false
+  def __parse__(module, known, map) do
+    nested = module.parse_nested(map)
+
+    {struct, extra} =
+      Enum.reduce(map, {module.__struct__(), %{}}, fn {key, raw}, {struct, extra} ->
+        case known do
+          %{^key => field} -> {%{struct | field => apply_nested(nested, field, raw)}, extra}
+          %{} -> {struct, Map.put(extra, key, raw)}
+        end
+      end)
+
+    %{struct | extra: extra}
+  end
+
   defmacro __using__(_opts) do
     quote do
       @behaviour Hotline.Type
-
-      @doc "Parse a raw map into this type struct."
-      def parse(nil), do: nil
-
-      def parse(%{} = map) when not is_struct(map) do
-        known_keys =
-          __MODULE__.__struct__()
-          |> Map.from_struct()
-          |> Map.keys()
-
-        nested = parse_nested(map)
-
-        attrs =
-          for key <- known_keys, into: %{} do
-            str_key = Atom.to_string(key)
-            raw = Map.get(map, str_key)
-            value = Hotline.Type.apply_nested(nested, key, raw)
-            {key, value}
-          end
-
-        struct(__MODULE__, attrs)
-      end
+      @before_compile Hotline.Type
 
       @doc "Parse a list of raw maps."
       def parse_list(nil), do: []
@@ -71,6 +76,31 @@ defmodule Hotline.Type do
       def parse_nested(_map), do: %{}
 
       defoverridable parse_nested: 1
+    end
+  end
+
+  @doc false
+  defmacro __before_compile__(env) do
+    struct = Macro.struct!(env.module, env)
+
+    unless Map.has_key?(struct, :extra) do
+      raise ArgumentError,
+            "#{inspect(env.module)} uses Hotline.Type and must declare an `extra: %{}` struct field"
+    end
+
+    known =
+      struct
+      |> Map.drop([:__struct__, :extra])
+      |> Map.keys()
+      |> Map.new(&{Atom.to_string(&1), &1})
+
+    quote do
+      @doc "Parse a raw map into this type struct. Unknown keys are kept in `:extra`."
+      def parse(nil), do: nil
+
+      def parse(%{} = map) when not is_struct(map) do
+        Hotline.Type.__parse__(__MODULE__, unquote(Macro.escape(known)), map)
+      end
     end
   end
 end
