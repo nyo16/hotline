@@ -12,16 +12,15 @@ Hotline gives you everything you need to build Telegram bots in Elixir — from 
 |---|---|
 | **Type-safe** | Parsed Telegram types with nested struct resolution |
 | **Long-polling** | Built-in `Hotline.Poller` with offset tracking, 409/429 handling |
-| **Webhooks** | `Hotline.Webhook` Plug with secret token verification |
+| **Webhooks** | `Hotline.Webhook` Plug that requires the secret token (fails closed) |
 | **Bot behaviour** | `use Hotline.Bot` for quick PubSub-driven bots |
 | **Bot DSL** | Declarative `command` and `on` macros for routing updates |
 | **Conversation flows** | Declarative DSL for multi-step conversations with validation and branching |
 | **Access control** | Restrict bots to specific user IDs via `allow` or `allowed_ids` |
 | **Streaming** | Lazy `Stream.resource` for IEx exploration |
 | **Broadway** | Optional `Hotline.BroadwayProducer` for pipeline processing |
-| **Code generator** | `mix hotline.gen` generates types and methods from the official API spec |
 | **Telemetry** | Request and update events out of the box |
-| **Native JSON** | Uses Elixir 1.18+ built-in `JSON` module — no Jason dependency |
+| **Native JSON** | Uses Elixir 1.18+ built-in `JSON` module for its own encoding and decoding |
 
 ## Installation
 
@@ -30,12 +29,19 @@ Add `hotline` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:hotline, "~> 0.1.0"}
+    {:hotline, "~> 0.3"}
   ]
 end
 ```
 
 Requires **Elixir ~> 1.18**.
+
+To format the DSL (`command`, `on`, `allow`, `step`) without parentheses, add
+`:hotline` to `import_deps` in your `.formatter.exs`:
+
+```elixir
+[import_deps: [:hotline], inputs: ["{mix,.formatter}.exs", "{config,lib,test}/**/*.{ex,exs}"]]
+```
 
 ## Configuration
 
@@ -53,6 +59,10 @@ config :hotline,
 # 3. System environment variables
 # export HOTLINE_TOKEN="your-bot-token"
 ```
+
+Surrounding whitespace in the token (e.g. a trailing newline from a secret file)
+is trimmed. Bots always send with this configured token; a `token:` option on a
+bot is ignored with a warning.
 
 ## Quick Start
 
@@ -118,7 +128,12 @@ end
 | `command` blocks | `update`, `state`, `chat_id`, `args` |
 | `on` blocks | `update`, `state`, `chat_id`, + type variable (e.g. `message`, `callback_query`) |
 
-Commands automatically handle `@botname` suffixes (e.g. `/start@mybot` matches `/start`).
+Commands automatically handle `@botname` suffixes (e.g. `/start@mybot` matches `/start`),
+and the command is split from its arguments on the first whitespace. Declaring two
+commands that map to the same handler (e.g. `/foo-bar` and `/foo_bar`) is a compile error.
+
+`handle_info/2` is overridable, e.g. for timers. End your clauses with
+`def handle_info(msg, state), do: super(msg, state)` so updates keep flowing.
 
 ### Manual Approach
 
@@ -144,16 +159,24 @@ You can also combine both — DSL handlers run first, unmatched updates fall thr
 
 ### Starting a Bot
 
-Add the poller and bot to your supervision tree:
+Add the bot and the poller to your supervision tree. Start the Poller **last**:
+its first `getUpdates` returns the backlog Telegram kept while your app was down,
+and updates broadcast before a subscriber exists are lost.
 
 ```elixir
 children = [
-  {Hotline.Poller, []},
-  {MyBot, []}
+  {MyBot, []},
+  {Hotline.Poller, []}
 ]
 
 Supervisor.start_link(children, strategy: :one_for_one)
 ```
+
+Updates are broadcast on the node-local `"hotline:updates"` PubSub topic, so in a
+cluster only the node running the Poller (or receiving the webhook) handles them.
+Delivery is at-least-once: a Poller restart may redeliver the last batch. Failed
+polls back off (5 s on 409, Telegram's `retry_after` on 429, otherwise
+exponential up to 60 s) and are logged when the error starts and when it clears.
 
 ### Restricting Access
 
@@ -180,26 +203,51 @@ end
 {MyBot, []}
 ```
 
-Compile-time and runtime IDs are merged. Updates from non-allowed users are silently dropped.
+Compile-time and runtime IDs are merged. Updates from non-allowed users are dropped
+and emit a `[:hotline, :update, :rejected]` telemetry event.
+
+- Omitting both `allow` and `allowed_ids` accepts everyone.
+- An allow-list that resolves to `[]` (`allow []`, an unset `{:config, key}`,
+  `allowed_ids: []`) rejects everyone and logs a warning at startup.
+- The sender is `from.id` for every update type that has one, `user.id` for poll
+  answers, and the chat id for channel posts. Updates without a sender (e.g.
+  `poll`) are rejected when an allow-list is set.
+
+The sender id comes from the update itself, so with webhooks the allow-list is only
+as strong as the webhook secret (see [Webhooks](#webhooks)).
 
 ### Chat Registry
 
-Hotline can automatically track all chats your bot interacts with, persisted across restarts via DETS:
+Hotline can automatically track all chats your bot interacts with, persisted across
+restarts through a pluggable `Hotline.Store` (DETS by default) with an in-memory
+read cache in front:
 
 ```elixir
 children = [
-  {Hotline.Poller, []},
-  {Hotline.ChatRegistry, dets_path: "priv/chats.dets"},
-  {MyBot, []}
+  {Hotline.ChatRegistry, dets_path: "/var/lib/my_app/hotline/chats.dets"},
+  {MyBot, []},
+  {Hotline.Poller, []}
 ]
 ```
 
-Or configure globally:
+Or configure the DETS path globally:
 
 ```elixir
 config :hotline,
-  chat_registry_path: "priv/chats.dets"
+  chat_registry_path: "/var/lib/my_app/hotline/chats.dets"
 ```
+
+Directories the registry creates are made `0700` and the data file `0600`; existing
+directories are left alone, so use a directory your app owns. For large datasets,
+use RocksDB (add `{:rocksdb, "~> 3.1"}` to your deps) and skip the in-RAM cache:
+
+```elixir
+{Hotline.ChatRegistry,
+ store: {Hotline.Store.RocksDB, path: "/var/lib/my_app/hotline/chats.db"},
+ cache: false}
+```
+
+Upgrading from 0.2.x: the default DETS store migrates existing records on first open.
 
 Then query known chats anytime:
 
@@ -256,23 +304,27 @@ end
 | `{:goto, :step, reset: true}` | Jump and clear accumulated data |
 | `{:retry, "message"}` | Stay on current step, send error message |
 | `:done` / `{:done, result}` | Complete the flow |
-| `:cancel` | Cancel the flow |
+| `:cancel` | Cancel the flow (runs `on_cancel/1`) |
+
+`prompt:` and `keyboard:` accept a literal, any expression (interpolated strings,
+module attributes, function calls), or a 1-arity function of the flow context.
 
 ### Running Flows
 
-Add `Hotline.Flow.Engine` to your supervision tree and trigger flows from your bot:
+Add `Hotline.Flow.Engine` to your supervision tree before the bots that use it,
+and pass it to the bot with `flow_engine:`:
 
 ```elixir
 children = [
-  {Hotline.Poller, []},
   {Hotline.Flow.Engine, []},
-  {MyBot, []}
+  {MyBot, []},
+  {Hotline.Poller, []}
 ]
 ```
 
 ```elixir
 defmodule MyBot do
-  use Hotline.Bot
+  use Hotline.Bot, flow_engine: Hotline.Flow.Engine
 
   command "/register" do
     Hotline.Flow.Engine.start_flow(chat_id, MyBot.Flows.Registration)
@@ -283,12 +335,22 @@ defmodule MyBot do
   end
 
   on :message do
-    unless Hotline.Flow.Engine.handles_update?(update) do
-      Hotline.send_message(%{chat_id: chat_id, text: "Try /register or /help"})
-    end
+    Hotline.send_message(%{chat_id: chat_id, text: "Try /register or /help"})
   end
 end
 ```
+
+After the allow-list check, the bot hands every update to
+`Hotline.Flow.Engine.dispatch/2` first. While a chat has an active flow, the flow
+consumes its messages and button presses and the bot's own handlers do not run.
+Commands (text starting with `/`) are never consumed by a flow, so `/cancel` always
+reaches the bot. Without `flow_engine:`, call `Hotline.Flow.Engine.dispatch/2`
+from your own `handle_update/2`.
+
+Prompts and `on_done/1`/`on_cancel/1` run in the bot process that handled the
+update, never inside the Engine. Flows idle for longer than `flow_ttl` (default
+24 hours) expire and run `on_cancel/1`; set `{Hotline.Flow.Engine, flow_ttl: :infinity}`
+to keep them forever.
 
 ### Inline Keyboards in Flows
 
@@ -310,21 +372,31 @@ end
 
 ## Webhooks
 
-Use `Hotline.Webhook` as a Plug, or deploy standalone with Bandit:
+Use `Hotline.Webhook` as a Plug, or deploy standalone with Bandit. Bandit is not a
+Hotline dependency, so add `{:bandit, "~> 1.0"}` to your deps:
 
 ```elixir
 children = [
-  {Bandit, plug: Hotline.Webhook.Router, port: 4000},
-  {MyBot, []}
+  {MyBot, []},
+  {Bandit, plug: Hotline.Webhook.Router, port: 4000}
 ]
 ```
 
-With secret token verification:
+The webhook requires the `secret_token` you passed to `setWebhook`, sent by Telegram
+in the `X-Telegram-Bot-Api-Secret-Token` header and compared in constant time:
 
 ```elixir
+Hotline.set_webhook(%{url: "https://example.com/webhook", secret_token: secret})
+
 config :hotline,
-  webhook_secret: "your-secret-token"
+  webhook_secret: System.fetch_env!("TG_WEBHOOK_SECRET")
 ```
+
+If `:webhook_secret` is unset (or empty), every request gets `401` and an error is
+logged: bot allow-lists trust the sender id in the update, so an unauthenticated
+webhook would let anyone impersonate an allowed user. To accept unauthenticated
+requests anyway (e.g. a proxy authenticates them), set `webhook_secret: :disabled`.
+Bodies over 1 MB are rejected with `413` and malformed updates with `400`.
 
 ## Sending Files
 
@@ -336,16 +408,42 @@ Hotline.send_photo(%{chat_id: chat_id, photo: {:file, "/path/to/photo.jpg"}})
 Hotline.send_document(%{chat_id: chat_id, document: {:file_content, pdf_binary, "report.pdf"}})
 ```
 
-## Code Generator
+## Telemetry
 
-Generate all Telegram API types and methods from the [official spec](https://github.com/PaulSonOfLars/telegram-bot-api-spec):
+| Event | Measurements | Metadata |
+|-------|--------------|----------|
+| `[:hotline, :request, :start]` | `system_time` | `method`, `params` |
+| `[:hotline, :request, :stop]` | `duration` | `method`, `params`, `result` (`:ok`/`:error`), `error` |
+| `[:hotline, :update, :received]` | | `update_id` |
+| `[:hotline, :update, :rejected]` | | `bot`, `sender_id`, `update_id` |
+| `[:hotline, :poller, :error]` | `backoff_ms` | `error` |
 
-```sh
-mix hotline.gen
-mix format
-```
+`params` has file contents replaced by their file names but still contains message
+text and chat ids, so avoid logging it verbatim.
 
-This creates full type modules in `lib/hotline/types/` and a `Hotline.GeneratedAPI` module with every API method, complete with typespecs and docs.
+## HTTP Client Behaviour
+
+- Only connection-refused errors are retried (the request never reached Telegram).
+  Timeouts, 429 and 5xx responses are returned as `{:error, %Hotline.Error{}}`, so
+  `sendMessage` is never sent twice; use `Hotline.Error.retry_after/1` for 429s.
+- `getUpdates` gets a receive timeout of its long-poll `timeout` plus 10 seconds.
+- Pass extra Req options per call with `req_options:`, e.g.
+  `Hotline.send_message(params, req_options: [receive_timeout: 5_000])`.
+- The bot token is redacted from every `Hotline.Error` message.
+
+## Types
+
+Parsed types keep fields Hotline doesn't model yet in `extra`, a map with the raw
+string keys, e.g. `message.extra["voice"]` or `update.extra["business_message"]`.
+
+## Code Generator (maintainers)
+
+`priv/generator/generate.exs` regenerates type modules and a `Hotline.GeneratedAPI`
+module from a pinned, checksummed copy of the
+[Bot API spec](https://github.com/PaulSonOfLars/telegram-bot-api-spec). It runs
+inside the hotline repository only (`mix hotline.gen`) and is not shipped in the
+Hex package. Set `HOTLINE_GEN_OUT` to write somewhere other than `lib/hotline`;
+hand-written seed types are never overwritten.
 
 ## Examples
 
@@ -368,4 +466,4 @@ HOTLINE_TOKEN="your-bot-token" mix run examples/echo_bot.exs
 
 ## License
 
-[MIT](LICENSE)
+[Apache License 2.0](LICENSE)

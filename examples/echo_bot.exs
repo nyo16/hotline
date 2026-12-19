@@ -20,9 +20,10 @@ defmodule EchoBot do
   end
 end
 
+# Start the Poller last so the bot is subscribed before the first getUpdates.
 children = [
-  {Hotline.Poller, []},
-  {EchoBot, []}
+  {EchoBot, []},
+  {Hotline.Poller, []}
 ]
 
 {:ok, _} = Supervisor.start_link(children, strategy: :one_for_one)
