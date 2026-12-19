@@ -25,11 +25,11 @@ defmodule Hotline.Flow do
         end
         def handle_input(:name, _, _ctx), do: {:retry, "Name must be at least 2 characters."}
 
-        def handle_input(:email, %{message: %{text: "/skip"}}, _ctx), do: {:next, store: %{email: nil}}
+        def handle_input(:email, %{message: %{text: "skip"}}, _ctx), do: {:next, store: %{email: nil}}
         def handle_input(:email, %{message: %{text: email}}, _ctx) do
           if String.contains?(email, "@"),
             do: {:next, store: %{email: email}},
-            else: {:retry, "Invalid email. Try again or /skip."}
+            else: {:retry, "Invalid email. Try again or send \\"skip\\"."}
         end
 
         def handle_input(:confirm, %{callback_query: %{data: "yes"}}, _ctx), do: :done
@@ -53,12 +53,20 @@ defmodule Hotline.Flow do
   ## Optional Callbacks
 
     * `on_done/1` — called when the flow completes (receives the final context)
-    * `on_cancel/1` — called when the flow is cancelled
+    * `on_cancel/1` — called when the flow is cancelled: via
+      `Hotline.Flow.Engine.cancel_flow/2`, by `handle_input/3` returning
+      `:cancel`, when `handle_input/3` crashes, or when the flow expires
+
+  `Hotline.Flow.Engine` runs both in the process that drove the transition
+  (the Bot, for dispatched updates); expiry runs `on_cancel/1` in a task.
 
   ## Running Flows
 
   Use `Hotline.Flow.Engine` to manage active flows. See `Hotline.Flow.Runner`
   for the pure execution logic.
+
+  Commands (message text starting with `/`) are not routed to flows by
+  `Hotline.Flow.Engine.dispatch/2`, so `handle_input/3` never sees them.
   """
 
   alias Hotline.Flow.Context
@@ -94,7 +102,12 @@ defmodule Hotline.Flow do
   ## Options
 
     * `:prompt` — a string or `fn ctx -> string end` sent to the user when entering the step
-    * `:keyboard` — inline keyboard markup (list of button rows) sent with the prompt
+    * `:keyboard` — inline keyboard markup (list of button rows), or `fn ctx -> rows end`,
+      sent with the prompt
+
+  Any expression works, including interpolated strings, module attributes and
+  function calls. When it evaluates to a 1-arity function, that function is
+  called with the flow context; otherwise the value is used as is.
   """
   defmacro step(name, opts \\ []) do
     prompt_clause = build_step_clause(:__prompt__, name, Keyword.get(opts, :prompt))
@@ -131,11 +144,24 @@ defmodule Hotline.Flow do
             "which is not valid — expected a string, a list, or a fn/1.#{hint}"
   end
 
-  defp build_step_clause(fun, name, fn_ast) do
+  defp build_step_clause(fun, name, {kind, _, _} = fn_ast) when kind in [:fn, :&] do
     quote do
       def unquote(fun)(unquote(name), flow_ctx), do: unquote(fn_ast).(flow_ctx)
     end
   end
+
+  # Any other expression (interpolated string, `@attr`, sigil, function call) may
+  # evaluate to a value or to a fn/1, so decide at runtime.
+  defp build_step_clause(fun, name, expr) do
+    quote do
+      def unquote(fun)(unquote(name), flow_ctx),
+        do: Hotline.Flow.__resolve__(unquote(expr), flow_ctx)
+    end
+  end
+
+  @doc false
+  def __resolve__(fun, ctx) when is_function(fun, 1), do: fun.(ctx)
+  def __resolve__(value, _ctx), do: value
 
   defmacro __before_compile__(env) do
     step_names = Module.get_attribute(env.module, :hotline_step_names) |> Enum.reverse()
