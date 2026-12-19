@@ -6,7 +6,12 @@ defmodule Hotline.PollerTest do
   # that only stays safe because those subscribers no-op on unknown updates.
   use ExUnit.Case
 
+  import ExUnit.CaptureLog
+
   alias Hotline.{Error, Poller}
+
+  # Error-path tests make the Poller log; keep that out of the test output.
+  @moduletag :capture_log
 
   defp unique_name, do: :"poller_#{System.unique_integer([:positive])}"
 
@@ -113,7 +118,7 @@ defmodule Hotline.PollerTest do
 
         case n do
           # retry_after: 0 keeps the backoff ~0ms so the re-poll lands inside the
-          # assert_receive window. The exact backoff is covered by backoff_ms/1
+          # assert_receive window. The exact backoff is covered by backoff_ms/2
           # unit tests — here we only care THAT it re-polls.
           1 -> {:error, Error.api(429, "Too Many Requests", %{"retry_after" => 0})}
           _ -> {:ok, [%{"update_id" => 77}]}
@@ -139,18 +144,98 @@ defmodule Hotline.PollerTest do
       assert :sys.get_state(pid).offset == 78
     end
 
-    test "backoff_ms/1 waits 5s on a 409 conflict" do
-      assert Poller.backoff_ms(Error.api(409, "Conflict")) == 5_000
+    test "backoff_ms/2 waits 5s on a 409 conflict, however many failures in a row" do
+      assert Poller.backoff_ms(Error.api(409, "Conflict"), 1) == 5_000
+      assert Poller.backoff_ms(Error.api(409, "Conflict"), 10) == 5_000
     end
 
-    test "backoff_ms/1 honours retry_after on a 429" do
+    test "backoff_ms/2 honours retry_after on a 429, however many failures in a row" do
       error = Error.api(429, "Too Many Requests", %{"retry_after" => 30})
-      assert Poller.backoff_ms(error) == 30_000
+      assert Poller.backoff_ms(error, 1) == 30_000
+      assert Poller.backoff_ms(error, 8) == 30_000
     end
 
-    test "backoff_ms/1 falls back to 1s for other errors" do
-      assert Poller.backoff_ms(Error.api(500, "Internal Server Error")) == 1_000
-      assert Poller.backoff_ms(Error.transport("connection refused")) == 1_000
+    test "backoff_ms/2 doubles from 1s for consecutive other errors, capped at 60s" do
+      error = Error.api(500, "Internal Server Error")
+
+      assert Enum.map(1..8, &Poller.backoff_ms(error, &1)) ==
+               [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+
+      assert Poller.backoff_ms(Error.transport("connection refused"), 1) == 1_000
+      assert Poller.backoff_ms(Error.transport("connection refused"), 1_000) == 60_000
+    end
+
+    test "resets the consecutive error count after a successful poll" do
+      test_pid = self()
+      counter = :atomics.new(1, [])
+
+      request_fun = fn _method, _params, _opts ->
+        n = :atomics.add_get(counter, 1, 1)
+        send(test_pid, {:request, n})
+
+        if n == 1,
+          do: {:error, Error.api(429, "Too Many Requests", %{"retry_after" => 0})},
+          else: {:ok, []}
+      end
+
+      pid = start_poller(nil, request_fun: request_fun)
+
+      assert_receive {:request, 2}
+      assert :sys.get_state(pid).errors == 0
+    end
+  end
+
+  def forward_poller_error(_event, measurements, meta, %{pid: pid, message: message}) do
+    if meta.error.message == message, do: send(pid, {:poller_error, measurements, meta})
+  end
+
+  describe "error telemetry and logging" do
+    test "emits [:hotline, :poller, :error] with the backoff and the error" do
+      message = "Internal Server Error #{System.unique_integer([:positive])}"
+      handler_id = "poller-error-#{System.unique_integer([:positive])}"
+
+      :telemetry.attach(
+        handler_id,
+        [:hotline, :poller, :error],
+        &__MODULE__.forward_poller_error/4,
+        %{pid: self(), message: message}
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      error = Error.api(500, message)
+
+      capture_log(fn ->
+        start_poller({:error, error})
+        assert_receive {:poller_error, %{backoff_ms: 1_000}, %{error: ^error}}
+      end)
+    end
+
+    test "logs once on entering the error state and once on recovery" do
+      test_pid = self()
+      counter = :atomics.new(1, [])
+
+      # Three consecutive failures (retry_after: 0 keeps them fast), then success.
+      request_fun = fn _method, _params, _opts ->
+        n = :atomics.add_get(counter, 1, 1)
+        send(test_pid, {:request, n})
+
+        if n <= 3,
+          do: {:error, Error.api(429, "Too Many Requests", %{"retry_after" => 0})},
+          else: {:ok, []}
+      end
+
+      log =
+        capture_log(fn ->
+          pid = start_poller(nil, request_fun: request_fun)
+          assert_receive {:request, 4}
+          # Sync past the 4th (successful) poll so its recovery log is emitted.
+          :sys.get_state(pid)
+        end)
+
+      assert length(String.split(log, "getUpdates failed")) == 2
+      assert log =~ "429: Too Many Requests"
+      assert length(String.split(log, "recovered after 3 failed poll(s)")) == 2
     end
   end
 
