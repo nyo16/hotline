@@ -6,7 +6,9 @@ defmodule Hotline.Store.ETS do
   of the owning process (`close/1` drops the table). Intended as the simplest
   reference implementation of the behaviour and as a fast, file-free test double.
 
-  Collections share one table via composite `{collection, key}` keys.
+  Collections share one table via composite `{collection, key}` keys. The table is
+  `:protected`: any process may read it, only the process that called `init/1`
+  writes (see the concurrency contract in `Hotline.Store`).
 
   ## Options
 
@@ -19,7 +21,7 @@ defmodule Hotline.Store.ETS do
 
   @impl true
   def init(opts) do
-    base = [:set, :public]
+    base = [:set, :protected, read_concurrency: true]
     ets_opts = if opts[:name], do: [:named_table | base], else: base
     table = :ets.new(opts[:name] || :hotline_store_ets, ets_opts)
     {:ok, table}
