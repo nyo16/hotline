@@ -12,7 +12,8 @@ defmodule Hotline.Types.CallbackQuery do
     :inline_message_id,
     :chat_instance,
     :data,
-    :game_short_name
+    :game_short_name,
+    extra: %{}
   ]
 
   @type t :: %__MODULE__{
@@ -22,7 +23,8 @@ defmodule Hotline.Types.CallbackQuery do
           inline_message_id: String.t() | nil,
           chat_instance: String.t(),
           data: String.t() | nil,
-          game_short_name: String.t() | nil
+          game_short_name: String.t() | nil,
+          extra: Hotline.Type.extra()
         }
 
   def parse_nested(_map) do

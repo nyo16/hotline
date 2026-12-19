@@ -17,19 +17,38 @@ defmodule Hotline.Store.DETS do
     * `close/1` always flushes (`:dets.close` syncs), so a clean stop never loses
       data.
     * `sync/1` forces an immediate flush for callers that want a hard durability
-      point (also used by tests to assert crash-survival deterministically).
+      point.
 
-  Consequence: a SIGKILL/power loss can drop writes newer than one `:sync_interval`
-  that were never flushed by `auto_save`, `sync/1`, or `close/1`.
+  The table is owned by the DETS server, not by the caller: if the process that
+  opened it dies (even with `:kill`), DETS closes the table and flushes its buffer.
+  So a crashed or killed *owner process* does not lose writes. What can drop writes
+  newer than one `:sync_interval` (not yet flushed by `auto_save`, `sync/1` or
+  `close/1`) is the whole VM dying — SIGKILL of the OS process, an OOM kill, or
+  power loss.
 
   ## Data at rest
 
-  Tracked values may be personal data persisted **unencrypted**. On `init/1` the
-  adapter locks its directory to `0700` **before** creating the file — closing the
-  brief world-readable window `:dets.open_file` would otherwise leave — then
-  restricts the file to `0600` (best effort; skipped with a warning on filesystems
-  without POSIX modes). Store the file in a private, app-owned subdirectory (not the
-  shared `priv/`), and apply disk-level encryption if the data warrants it.
+  Tracked values may be personal data persisted **unencrypted**. On `init/1`:
+
+    * Every directory the adapter has to **create** (the file's directory and any
+      missing ancestors) is created with mode `0700`. Directories that already exist
+      — `priv/`, `/tmp`, the working directory — are never chmodded.
+    * The file is restricted to `0600` right after `:dets.open_file` creates it,
+      before any data is written to it.
+
+  If the file's directory already existed, the new file is briefly created at the
+  process umask (while still empty) before being tightened. Point `:path` at a
+  private, app-owned subdirectory that does not exist yet (e.g.
+  `"priv/hotline/chats.dets"`) so it is created `0700`, and apply disk-level
+  encryption if the data warrants it. Chmod is best effort: on filesystems without
+  POSIX modes it is skipped with a warning.
+
+  ## Legacy migration
+
+  Hotline 0.2.x stored registry rows as `{chat_id, entry}`. Pass
+  `migrate_legacy: collection` and `init/1` rewrites every row whose key is not a
+  `{collection, key}` tuple to `{{collection, key}, entry}`, logging how many rows it
+  migrated. `Hotline.ChatRegistry` does this for its default DETS store.
 
   ## Options
 
@@ -38,6 +57,8 @@ defmodule Hotline.Store.DETS do
       disables periodic flushing)
     * `:name` — namespace for the DETS table atom (default derived from the path).
       Must be unique per open file within the VM.
+    * `:migrate_legacy` — collection to move bare-keyed legacy rows into (default:
+      no migration)
   """
 
   @behaviour Hotline.Store
@@ -51,25 +72,13 @@ defmodule Hotline.Store.DETS do
     path = Keyword.fetch!(opts, :path)
     sync_interval = Keyword.get(opts, :sync_interval, @default_sync_interval)
     table = opts[:name] || :"hotline_store_dets_#{:erlang.phash2(path)}"
-
-    dir = Path.dirname(path)
-    File.mkdir_p!(dir)
-
-    # Lock the directory to owner-only BEFORE opening the file: :dets.open_file
-    # creates the file at the default umask (a brief world-readable window), and a
-    # 0700 dir makes that new file unreachable by other users during that window.
-    restrict_dir_permissions(dir)
-
     open_opts = [file: String.to_charlist(path), auto_save: auto_save(sync_interval)]
 
-    case :dets.open_file(table, open_opts) do
-      {:ok, ^table} ->
-        # Then tighten the file itself — values are persisted unencrypted.
-        restrict_file_permissions(path)
-        {:ok, table}
-
-      {:error, reason} ->
-        {:error, reason}
+    with :ok <- Hotline.Store.mkdir_private(Path.dirname(path)),
+         {:ok, ^table} <- :dets.open_file(table, open_opts) do
+      # Tighten the file before anything is written — values are unencrypted.
+      Hotline.Store.chmod_best_effort(path, 0o600)
+      migrate_legacy(table, opts[:migrate_legacy])
     end
   end
 
@@ -88,6 +97,7 @@ defmodule Hotline.Store.DETS do
     case :dets.lookup(table, {coll, key}) do
       [{_k, value}] -> {:ok, value}
       [] -> :error
+      {:error, _reason} = error -> error
     end
   end
 
@@ -118,7 +128,7 @@ defmodule Hotline.Store.DETS do
   A hard durability point on top of the periodic `auto_save`. Not part of the
   `Hotline.Store` behaviour — specific to this adapter.
   """
-  @spec sync(Hotline.Store.handle()) :: :ok
+  @spec sync(Hotline.Store.handle()) :: :ok | {:error, term}
   def sync(table), do: :dets.sync(table)
 
   # A non-positive / :infinity interval disables auto_save, leaving durability to a
@@ -127,24 +137,47 @@ defmodule Hotline.Store.DETS do
   defp auto_save(ms) when is_integer(ms) and ms > 0, do: ms
   defp auto_save(_), do: :infinity
 
-  # Restrict the DETS directory to owner-only rwx (before the file is created).
-  defp restrict_dir_permissions(dir), do: chmod_best_effort(dir, 0o700)
+  defp migrate_legacy(table, nil), do: {:ok, table}
 
-  # Restrict the DETS file to owner-only rw (after :dets.open_file creates it).
-  defp restrict_file_permissions(path), do: chmod_best_effort(path, 0o600)
-
-  # Best effort: File.chmod returns {:error, :enotsup} on filesystems without
-  # POSIX modes (e.g. Windows); warn rather than crash the store there.
-  defp chmod_best_effort(path, mode) do
-    case File.chmod(path, mode) do
-      :ok ->
-        :ok
-
-      {:error, reason} ->
-        Logger.warning(
-          "Hotline.Store.DETS could not restrict permissions on #{path} " <>
-            "(#{inspect(reason)}); ensure it is stored in a private, app-owned directory."
+  # Rewrite every row whose key is not a tuple (0.2.x `{chat_id, entry}`) into the
+  # `{{coll, key}, entry}` layout, then flush so the migration is durable.
+  defp migrate_legacy(table, coll) do
+    with {:ok, legacy} <- select_legacy(table),
+         :ok <- migrate_rows(table, coll, legacy),
+         :ok <- :dets.sync(table) do
+      if legacy != [] do
+        Logger.info(
+          "Hotline.Store.DETS migrated #{length(legacy)} legacy row(s) into #{inspect(coll)}"
         )
+      end
+
+      {:ok, table}
+    else
+      {:error, reason} ->
+        :dets.close(table)
+        {:error, {:legacy_migration_failed, reason}}
+    end
+  end
+
+  defp select_legacy(table) do
+    case :dets.select(table, [{{:"$1", :_}, [{:not, {:is_tuple, :"$1"}}], [:"$_"]}]) do
+      rows when is_list(rows) -> {:ok, rows}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp migrate_rows(_table, _coll, []), do: :ok
+
+  defp migrate_rows(table, coll, rows) do
+    with :ok <- :dets.insert(table, Enum.map(rows, fn {key, value} -> {{coll, key}, value} end)) do
+      Enum.reduce_while(rows, :ok, fn {key, _value}, :ok -> delete_legacy(table, key) end)
+    end
+  end
+
+  defp delete_legacy(table, key) do
+    case :dets.delete(table, key) do
+      :ok -> {:cont, :ok}
+      error -> {:halt, error}
     end
   end
 end

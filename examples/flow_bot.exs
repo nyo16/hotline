@@ -1,7 +1,8 @@
 # Flow Bot — multi-step conversation flows with registration, feedback, and settings.
 #
 # Demonstrates:
-#   - Linear steps with validation and /skip
+#   - Linear steps with validation and "skip"
+#   - Routing updates into flows with `use Hotline.Bot, flow_engine: ...`
 #   - Inline keyboard choices with callback queries
 #   - Numeric validation and free-text input
 #   - Multiple flows, /cancel, /status, /help
@@ -18,7 +19,7 @@ defmodule FlowBot.Flows.Registration do
 
   step(:email,
     prompt: fn ctx ->
-      "Nice to meet you, #{ctx.data.name}! What's your email?\n\nSend /skip to skip."
+      "Nice to meet you, #{ctx.data.name}! What's your email?\n\nSend \"skip\" to skip."
     end
   )
 
@@ -43,17 +44,18 @@ defmodule FlowBot.Flows.Registration do
 
   def handle_input(:name, _, _ctx), do: {:retry, "Name must be at least 2 characters. Try again:"}
 
-  def handle_input(:email, %{message: %{text: "/skip"}}, _ctx) do
+  # Commands (text starting with "/") never reach a flow, so plain "skip" is used.
+  def handle_input(:email, %{message: %{text: "skip"}}, _ctx) do
     {:next, store: %{email: nil}}
   end
 
   def handle_input(:email, %{message: %{text: email}}, _ctx) do
     if String.contains?(email, "@") and String.contains?(email, "."),
       do: {:next, store: %{email: String.trim(email)}},
-      else: {:retry, "That doesn't look like a valid email. Try again or send /skip."}
+      else: {:retry, "That doesn't look like a valid email. Try again or send \"skip\"."}
   end
 
-  def handle_input(:email, _, _ctx), do: {:retry, "Please send your email or /skip."}
+  def handle_input(:email, _, _ctx), do: {:retry, "Please send your email or \"skip\"."}
 
   def handle_input(:confirm, %{callback_query: %{data: "yes"}}, _ctx), do: :done
 
@@ -95,7 +97,7 @@ defmodule FlowBot.Flows.Feedback do
   step(:comment,
     prompt: fn ctx ->
       stars = String.duplicate("⭐", ctx.data.rating)
-      "#{stars}\n\nAny additional comments? Send /skip if none."
+      "#{stars}\n\nAny additional comments? Send \"skip\" if none."
     end
   )
 
@@ -116,7 +118,7 @@ defmodule FlowBot.Flows.Feedback do
 
   def handle_input(:rating, _, _ctx), do: {:retry, "Please rate 1-5."}
 
-  def handle_input(:comment, %{message: %{text: "/skip"}}, _ctx) do
+  def handle_input(:comment, %{message: %{text: "skip"}}, _ctx) do
     {:done, :no_comment}
   end
 
@@ -124,7 +126,8 @@ defmodule FlowBot.Flows.Feedback do
     {:done, comment}
   end
 
-  def handle_input(:comment, _, _ctx), do: {:retry, "Please type your comment or send /skip."}
+  def handle_input(:comment, _, _ctx),
+    do: {:retry, "Please type your comment or send \"skip\"."}
 
   @impl true
   def on_done(ctx) do
@@ -186,7 +189,10 @@ end
 # --- Bot ---
 
 defmodule FlowBot do
-  use Hotline.Bot
+  # Every update is offered to the Engine first; while a chat has an active flow
+  # the flow consumes its messages and button presses, and handle_update/2 below
+  # only sees commands and updates from chats without a flow.
+  use Hotline.Bot, flow_engine: Hotline.Flow.Engine
 
   @commands """
   Available commands:
@@ -251,14 +257,12 @@ defmodule FlowBot do
     {:noreply, state}
   end
 
-  def handle_update(%{message: %{text: text, chat: %{id: chat_id}}} = update, state)
+  def handle_update(%{message: %{text: text, chat: %{id: chat_id}}}, state)
       when is_binary(text) do
-    unless Hotline.Flow.Engine.handles_update?(update) do
-      Hotline.send_message(%{
-        chat_id: chat_id,
-        text: "I don't understand that. Try /help for available commands."
-      })
-    end
+    Hotline.send_message(%{
+      chat_id: chat_id,
+      text: "I don't understand that. Try /help for available commands."
+    })
 
     {:noreply, state}
   end
@@ -281,10 +285,12 @@ end
 
 # --- Supervision Tree ---
 
+# The Poller goes last so the Engine and the bot are running before the first
+# getUpdates returns the backlog.
 children = [
-  {Hotline.Poller, []},
   {Hotline.Flow.Engine, []},
-  {FlowBot, []}
+  {FlowBot, []},
+  {Hotline.Poller, []}
 ]
 
 {:ok, _} = Supervisor.start_link(children, strategy: :one_for_one)

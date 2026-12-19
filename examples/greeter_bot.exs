@@ -50,9 +50,10 @@ defmodule GreeterBot do
   end
 end
 
+# Start the Poller last so the bot is subscribed before the first getUpdates.
 children = [
-  {Hotline.Poller, []},
-  {GreeterBot, []}
+  {GreeterBot, []},
+  {Hotline.Poller, []}
 ]
 
 {:ok, _} = Supervisor.start_link(children, strategy: :one_for_one)

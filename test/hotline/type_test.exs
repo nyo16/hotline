@@ -19,18 +19,24 @@ defmodule Hotline.TypeTest do
       assert User.parse(nil) == nil
     end
 
-    test "drops unknown fields" do
+    test "keeps unknown fields in extra with string keys and raw values" do
       user =
         User.parse(%{
           "id" => 1,
           "is_bot" => false,
           "first_name" => "Test",
-          "unknown_field" => "should be dropped",
+          "unknown_field" => %{"nested" => [1, 2]},
           "another_unknown" => 42
         })
 
       assert %User{id: 1, first_name: "Test"} = user
+      assert user.extra == %{"unknown_field" => %{"nested" => [1, 2]}, "another_unknown" => 42}
       refute Map.has_key?(Map.from_struct(user), :unknown_field)
+    end
+
+    test "extra is empty when every key is known" do
+      assert %User{extra: extra} = User.parse(%{"id" => 1, "is_bot" => true, "first_name" => "B"})
+      assert extra == %{}
     end
 
     test "handles missing optional fields" do
@@ -75,6 +81,27 @@ defmodule Hotline.TypeTest do
         })
 
       assert %Message{from: nil, reply_to_message: nil} = msg
+    end
+
+    test "keeps unknown keys at every nesting level while parsing known nested types" do
+      msg =
+        Message.parse(%{
+          "message_id" => 1,
+          "date" => 0,
+          "chat" => %{"id" => 100, "type" => "private", "is_forum" => true},
+          "from" => %{"id" => 200, "is_bot" => false, "first_name" => "A"},
+          "text" => "hi",
+          "link_preview_options" => %{"is_disabled" => true}
+        })
+
+      assert %Message{
+               text: "hi",
+               chat: %Chat{id: 100, extra: %{"is_forum" => true}},
+               from: %User{id: 200, extra: user_extra},
+               extra: %{"link_preview_options" => %{"is_disabled" => true}}
+             } = msg
+
+      assert user_extra == %{}
     end
 
     test "parses recursive reply_to_message" do
@@ -164,6 +191,33 @@ defmodule Hotline.TypeTest do
         })
 
       assert %Update{update_id: 1001, inline_query: %{"id" => "iq1"}} = update
+    end
+
+    test "keeps unknown update kinds raw in extra" do
+      boost = %{"chat" => %{"id" => 1, "type" => "channel"}, "boost" => %{"boost_id" => "b"}}
+
+      update =
+        Update.parse(%{
+          "update_id" => 1002,
+          "chat_boost" => boost,
+          "business_message" => %{"message_id" => 3}
+        })
+
+      assert %Update{update_id: 1002, message: nil} = update
+      assert update.extra == %{"chat_boost" => boost, "business_message" => %{"message_id" => 3}}
+    end
+  end
+
+  describe "use Hotline.Type" do
+    test "refuses to compile a type without an :extra field" do
+      assert_raise ArgumentError, ~r/must declare an `extra: %\{\}` struct field/, fn ->
+        Code.compile_string("""
+        defmodule Hotline.TypeTest.NoExtra do
+          use Hotline.Type
+          defstruct [:id]
+        end
+        """)
+      end
     end
   end
 

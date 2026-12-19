@@ -35,18 +35,28 @@ defmodule Hotline.Bot do
   Start the bot in your supervision tree:
 
       children = [
-        {MyBot, token: "your-bot-token"}
+        {MyBot, []}
       ]
+
+  The bot token is resolved from `config :hotline, token: ...` or the
+  `HOTLINE_TOKEN` environment variable, never from bot options.
 
   ### Dispatch Priority
 
   When an update arrives, handlers are checked in this order:
 
+  0. **Flows** — if a `:flow_engine` is configured and the chat has an active
+     flow, the flow consumes the update (see "Conversation flows" below)
   1. **Commands** — if the message text starts with `/`, declared `command` handlers
      are checked first (in declaration order)
   2. **Type handlers** — `on` handlers matching the update type
   3. **Fallback** — `handle_update/2` if defined manually
   4. **Default** — `{:noreply, state}`
+
+  Command text is split on the first run of whitespace, so `"/echo hi"` and
+  `"/echo\\nhi"` both match `/echo` with `args` set to `"hi"`. Two `command`
+  declarations that map to the same handler (e.g. `"/foo-bar"` and `"/foo_bar"`,
+  or a repeated `"/start"`) raise a `CompileError`.
 
   ### Handler Bindings
 
@@ -77,12 +87,53 @@ defmodule Hotline.Bot do
   out. The bot logs a `Logger.warning` at init whenever the merged allow-list is
   empty so this is visible in the logs.
 
+  The sender checked against the allow-list is `from.id` for every update type
+  that carries a `from` user, `user.id` (or `voter_chat.id`) for `poll_answer`.
+
   > #### `channel_post` note {: .info}
   >
-  > For `channel_post` updates there is no `from` user, so `extract_sender_id/1`
-  > falls back to the *chat* id. That chat id is then checked against the *user*
-  > allow-list. If you allow channel posts, add the relevant chat ids to the
-  > allow-list. Updates with no extractable sender fail closed (rejected).
+  > For `channel_post` and `edited_channel_post` updates there is no `from` user,
+  > so the *chat* id is used instead. That chat id is then checked against the
+  > *user* allow-list. If you allow channel posts, add the relevant chat ids to
+  > the allow-list. Updates with no extractable sender (e.g. `poll`) fail closed
+  > (rejected) whenever an allow-list is set.
+
+  ## Conversation flows
+
+  To route updates through a `Hotline.Flow.Engine`, pass `flow_engine:` to
+  `use Hotline.Bot` (or as a start option, which takes precedence):
+
+      defmodule MyBot do
+        use Hotline.Bot, flow_engine: Hotline.Flow.Engine
+
+        command "/register" do
+          Hotline.Flow.Engine.start_flow(chat_id, MyApp.RegistrationFlow)
+        end
+
+        command "/cancel" do
+          Hotline.Flow.Engine.cancel_flow(chat_id)
+        end
+      end
+
+  After the allow-list check, every update is first offered to
+  `Hotline.Flow.Engine.dispatch/2`. When the chat has an active flow the flow
+  consumes the update and no `command`/`on`/`handle_update/2` handler runs.
+  Messages starting with `/` are never consumed by a flow, so commands such as
+  `/cancel` always reach the bot.
+
+  ## Handling other messages
+
+  `handle_info/2` is overridable, e.g. for timers. Your clauses must end with a
+  catch-all that delegates to the default implementation, otherwise updates
+  (`{:hotline_update, update}`) are no longer handled:
+
+      @impl GenServer
+      def handle_info(:tick, state) do
+        Process.send_after(self(), :tick, 60_000)
+        {:noreply, state}
+      end
+
+      def handle_info(msg, state), do: super(msg, state)
 
   ## Manual Usage
 
@@ -100,11 +151,16 @@ defmodule Hotline.Bot do
 
   ## Options
 
-    * `:token` — bot token (can also be set via config or env var)
     * `:allowed_ids` — list of user IDs permitted to interact (merged with `allow`).
       An empty merged list means deny-all; omit entirely for allow-all.
     * `:chat_id` — initial chat ID (auto-detected from first message if omitted)
-    * `:name` — process name (defaults to module name)
+    * `:name` — process name (defaults to module name; a `use Hotline.Bot, name: ...`
+      option takes precedence)
+    * `:flow_engine` — a `Hotline.Flow.Engine` server to route updates through
+      (overrides `use Hotline.Bot, flow_engine: ...`)
+
+  A `:token` option is ignored (with a warning): the token always comes from
+  config or the environment.
 
   ## Callbacks
 
@@ -118,6 +174,8 @@ defmodule Hotline.Bot do
   @optional_callbacks handle_update: 2, init_bot: 1
 
   require Logger
+
+  alias Hotline.Flow.Engine
 
   @valid_update_types [
     :message,
@@ -166,6 +224,7 @@ defmodule Hotline.Bot do
           Hotline.Bot.merge_allowed_ids(declared, resolved_declared, init_opts[:allowed_ids])
 
         Hotline.Bot.warn_if_deny_all(merged_ids, __MODULE__)
+        Hotline.Bot.warn_if_token(init_opts, __MODULE__)
 
         # Store opts WITHOUT the token: the framework never reads it (bots send via
         # Config-resolved tokens), and keeping it here would leak it into SASL crash
@@ -173,6 +232,7 @@ defmodule Hotline.Bot do
         state = %{
           chat_id: init_opts[:chat_id],
           allowed_ids: merged_ids,
+          flow_engine: Keyword.get(init_opts, :flow_engine, unquote(opts[:flow_engine])),
           opts: Hotline.Bot.sanitize_opts(init_opts)
         }
 
@@ -203,7 +263,10 @@ defmodule Hotline.Bot do
                 state
             end
 
-          handle_update(update, state)
+          case Hotline.Bot.__dispatch_flow__(update, state.flow_engine) do
+            :handled -> {:noreply, state}
+            :ignored -> handle_update(update, state)
+          end
         else
           # Give operators a signal for *why* a bot ignored a user, mirroring the
           # poller's [:hotline, :update, :received] event.
@@ -233,7 +296,7 @@ defmodule Hotline.Bot do
         end
       end
 
-      defoverridable start_link: 1, init: 1, format_status: 1
+      defoverridable start_link: 1, init: 1, handle_info: 2, format_status: 1
     end
   end
 
@@ -265,12 +328,7 @@ defmodule Hotline.Bot do
         _ = var!(state)
         _ = var!(chat_id)
         _ = var!(args)
-        result = unquote(body)
-
-        case result do
-          {:noreply, new_state} -> {:noreply, new_state}
-          _ -> {:noreply, var!(state)}
-        end
+        Hotline.Bot.__normalize_reply__(unquote(body), var!(state))
       end
     end
   end
@@ -318,12 +376,7 @@ defmodule Hotline.Bot do
         _ = var!(chat_id)
         unquote(type_var) = Map.get(var!(update), unquote(update_type))
         _ = unquote(type_var)
-        result = unquote(body)
-
-        case result do
-          {:noreply, new_state} -> {:noreply, new_state}
-          _ -> {:noreply, var!(state)}
-        end
+        Hotline.Bot.__normalize_reply__(unquote(body), var!(state))
       end
     end
   end
@@ -357,6 +410,12 @@ defmodule Hotline.Bot do
   defp validate_allowed_ids!(ids) when is_list(ids), do: :ok
   defp validate_allowed_ids!({:config, _key}), do: :ok
 
+  defp validate_allowed_ids!(nil) do
+    raise ArgumentError,
+          "allow/1 expects a list of user IDs or {:config, key}, got: nil. " <>
+            "Omit `allow` entirely to accept all users, or use `allow []` to reject all."
+  end
+
   defp validate_allowed_ids!(scalar)
        when is_integer(scalar) or is_float(scalar) or is_binary(scalar) or is_atom(scalar) do
     raise ArgumentError,
@@ -370,6 +429,8 @@ defmodule Hotline.Bot do
     commands = Module.get_attribute(env.module, :hotline_commands) |> Enum.reverse()
     handlers = Module.get_attribute(env.module, :hotline_handlers) |> Enum.reverse()
     allowed_ids = Module.get_attribute(env.module, :hotline_allowed_ids) |> Enum.reverse()
+
+    _seen = validate_unique_commands!(env, commands)
 
     has_custom = Module.defines?(env.module, {:handle_update, 2})
     has_dsl = commands != [] or handlers != []
@@ -431,6 +492,26 @@ defmodule Hotline.Bot do
 
       defoverridable handle_update: 2
     end
+  end
+
+  # Two commands that normalise to the same function name (e.g. "/foo-bar" and
+  # "/foo_bar", or a repeated "/start") would define clashing handler clauses, so
+  # the second one could never run. `commands` is in declaration order.
+  defp validate_unique_commands!(env, commands) do
+    Enum.reduce(commands, %{}, fn {cmd_string, func_name}, seen ->
+      case seen do
+        %{^func_name => previous} ->
+          raise CompileError,
+            file: env.file,
+            line: env.line,
+            description:
+              "command #{inspect(cmd_string)} conflicts with the previously declared " <>
+                "command #{inspect(previous)}: both map to handler #{func_name}/4"
+
+        %{} ->
+          Map.put(seen, func_name, cmd_string)
+      end
+    end)
   end
 
   defp cmd_to_func_name(cmd_string) do
@@ -533,33 +614,76 @@ defmodule Hotline.Bot do
   # -- Public runtime helpers --
 
   @doc false
+  def __normalize_reply__({:noreply, new_state}, _state), do: {:noreply, new_state}
+  def __normalize_reply__(_other, state), do: {:noreply, state}
+
+  @doc false
+  def __dispatch_flow__(_update, nil), do: :ignored
+  def __dispatch_flow__(update, engine), do: Engine.dispatch(update, engine)
+
+  @doc false
   def allowed?(_sender_id, nil), do: true
   def allowed?(nil, _allowed_ids), do: false
   def allowed?(sender_id, allowed_ids), do: sender_id in allowed_ids
 
-  # Resolve the "sender" id used for access control. `channel_post` updates have
-  # no `from` user, so we fall back to the *chat* id — meaning a channel's chat id
-  # is checked against the *user* allow-list (allow channel posts by adding the
-  # chat id to the allow-list). Anything with no extractable sender returns nil,
-  # which `allowed?/2` rejects (fail closed).
+  # Resolve the "sender" id used for access control. `Hotline.Types.Update` parses
+  # message-like and callback_query payloads into atom-keyed structs and keeps the
+  # other payloads as raw string-keyed maps, so each group matches its own keys.
+  # `channel_post` updates have no `from` user, so we fall back to the *chat* id —
+  # meaning a channel's chat id is checked against the *user* allow-list (allow
+  # channel posts by adding the chat id to the allow-list). Anything with no
+  # extractable sender (e.g. `poll`) returns nil, which `allowed?/2` rejects (fail
+  # closed).
   @doc false
-  def extract_sender_id(%{message: %{from: %{id: id}}}), do: id
-  def extract_sender_id(%{callback_query: %{from: %{id: id}}}), do: id
-  def extract_sender_id(%{edited_message: %{from: %{id: id}}}), do: id
-  def extract_sender_id(%{channel_post: %{chat: %{id: id}}}), do: id
+  def extract_sender_id(update)
+
+  for type <- [:message, :edited_message, :callback_query] do
+    def extract_sender_id(%{unquote(type) => %{from: %{id: id}}}), do: id
+  end
+
+  for type <- [:channel_post, :edited_channel_post] do
+    def extract_sender_id(%{unquote(type) => %{chat: %{id: id}}}), do: id
+  end
+
+  for type <- [
+        :inline_query,
+        :chosen_inline_result,
+        :shipping_query,
+        :pre_checkout_query,
+        :my_chat_member,
+        :chat_member,
+        :chat_join_request
+      ] do
+    def extract_sender_id(%{unquote(type) => %{"from" => %{"id" => id}}}), do: id
+  end
+
+  # PollAnswer carries `user` for regular votes and `voter_chat` for anonymous
+  # votes cast on behalf of a chat.
+  def extract_sender_id(%{poll_answer: %{"user" => %{"id" => id}}}), do: id
+  def extract_sender_id(%{poll_answer: %{"voter_chat" => %{"id" => id}}}), do: id
   def extract_sender_id(_), do: nil
 
+  # Chat the update belongs to. Update types without a chat (inline queries,
+  # payments, polls, poll answers) return nil.
   @doc false
-  def extract_chat_id(%{message: %{chat: %{id: id}}}), do: id
+  def extract_chat_id(update)
+
+  for type <- [:message, :edited_message, :channel_post, :edited_channel_post] do
+    def extract_chat_id(%{unquote(type) => %{chat: %{id: id}}}), do: id
+  end
+
   def extract_chat_id(%{callback_query: %{message: %{chat: %{id: id}}}}), do: id
-  def extract_chat_id(%{edited_message: %{chat: %{id: id}}}), do: id
-  def extract_chat_id(%{channel_post: %{chat: %{id: id}}}), do: id
+
+  for type <- [:my_chat_member, :chat_member, :chat_join_request] do
+    def extract_chat_id(%{unquote(type) => %{"chat" => %{"id" => id}}}), do: id
+  end
+
   def extract_chat_id(_), do: nil
 
   @doc false
   def parse_command(text) do
     {cmd_part, args} =
-      case String.split(text, " ", parts: 2) do
+      case String.split(text, ~r/\s+/, parts: 2) do
         [cmd] -> {cmd, ""}
         [cmd, rest] -> {cmd, rest}
       end
@@ -627,4 +751,16 @@ defmodule Hotline.Bot do
   end
 
   def warn_if_deny_all(_merged, _module), do: :ok
+
+  @doc false
+  def warn_if_token(opts, module) do
+    if Keyword.has_key?(opts, :token) do
+      Logger.warning(
+        "#{inspect(module)}: the :token option is ignored. The bot token is read from " <>
+          "`config :hotline, token: ...` or the HOTLINE_TOKEN environment variable."
+      )
+    end
+
+    :ok
+  end
 end

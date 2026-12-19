@@ -28,16 +28,25 @@ defmodule Hotline.Config do
     end
   end
 
-  @doc "Resolve the bot token. Raises if not configured."
+  @doc """
+  Resolve the bot token, trimming surrounding whitespace.
+
+  Raises if no token is configured or the token is blank.
+  """
   def token!(opts \\ []) do
-    resolve(:token, opts) ||
-      raise """
-      Hotline bot token not configured.
-      Set via one of:
-        - opts: [token: "..."]
-        - config :hotline, token: "..."
-        - HOTLINE_TOKEN env var
-      """
+    with token when is_binary(token) <- resolve(:token, opts),
+         token when token != "" <- String.trim(token) do
+      token
+    else
+      _ ->
+        raise """
+        Hotline bot token not configured (missing or blank).
+        Set via one of:
+          - opts: [token: "..."]
+          - config :hotline, token: "..."
+          - HOTLINE_TOKEN env var
+        """
+    end
   end
 
   @doc "Resolve the base URL for the Telegram API."

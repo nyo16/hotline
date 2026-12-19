@@ -1,5 +1,10 @@
 defmodule Hotline.Types.Update do
-  @moduledoc "Telegram Update object."
+  @moduledoc """
+  Telegram Update object.
+
+  Update kinds without a dedicated field (for example `business_message` or
+  `chat_boost`) are kept raw in `:extra`, keyed by their Bot API name.
+  """
 
   use Hotline.Type
 
@@ -20,7 +25,8 @@ defmodule Hotline.Types.Update do
     :poll_answer,
     :my_chat_member,
     :chat_member,
-    :chat_join_request
+    :chat_join_request,
+    extra: %{}
   ]
 
   @type t :: %__MODULE__{
@@ -38,7 +44,8 @@ defmodule Hotline.Types.Update do
           poll_answer: map() | nil,
           my_chat_member: map() | nil,
           chat_member: map() | nil,
-          chat_join_request: map() | nil
+          chat_join_request: map() | nil,
+          extra: Hotline.Type.extra()
         }
 
   def parse_nested(_map) do

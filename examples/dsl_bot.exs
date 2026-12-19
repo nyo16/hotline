@@ -1,7 +1,7 @@
 # Example: Bot using the declarative DSL
 #
-# Run with:
-#   HOTLINE_TOKEN=your-token elixir examples/dsl_bot.exs
+# Usage:
+#   HOTLINE_TOKEN="your-bot-token" mix run examples/dsl_bot.exs
 
 defmodule DslBot do
   use Hotline.Bot
@@ -49,9 +49,10 @@ defmodule DslBot do
   end
 end
 
+# Start the Poller last so the bot is subscribed before the first getUpdates.
 children = [
-  {Hotline.Poller, []},
-  {DslBot, []}
+  {DslBot, []},
+  {Hotline.Poller, []}
 ]
 
 {:ok, _} = Supervisor.start_link(children, strategy: :one_for_one)

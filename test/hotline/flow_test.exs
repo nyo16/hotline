@@ -63,6 +63,23 @@ defmodule Hotline.FlowTest do
     def on_cancel(_ctx), do: :cancelled
   end
 
+  defmodule ExpressionFlow do
+    use Hotline.Flow
+
+    @app "Hotline"
+    @yes_no [[%{text: "Yes", callback_data: "yes"}, %{text: "No", callback_data: "no"}]]
+
+    step(:welcome, prompt: "Welcome to #{@app}!", keyboard: @yes_no)
+    step(:call, prompt: String.upcase("shout"), keyboard: rows())
+    step(:dynamic, prompt: greeter())
+
+    @impl true
+    def handle_input(_step, _update, _ctx), do: :next
+
+    def rows, do: [[%{text: "OK", callback_data: "ok"}]]
+    def greeter, do: fn ctx -> "Hi #{ctx.data.name}" end
+  end
+
   describe "__steps__/0" do
     test "returns steps in declaration order" do
       assert StringPromptFlow.__steps__() == [:name, :email]
@@ -88,6 +105,17 @@ defmodule Hotline.FlowTest do
       assert StringPromptFlow.__prompt__(:unknown, ctx) == nil
     end
 
+    test "evaluates interpolated strings and function calls as values" do
+      ctx = %Hotline.Flow.Context{data: %{}}
+      assert ExpressionFlow.__prompt__(:welcome, ctx) == "Welcome to Hotline!"
+      assert ExpressionFlow.__prompt__(:call, ctx) == "SHOUT"
+    end
+
+    test "calls a function returned by an expression with the context" do
+      ctx = %Hotline.Flow.Context{data: %{name: "Alice"}}
+      assert ExpressionFlow.__prompt__(:dynamic, ctx) == "Hi Alice"
+    end
+
     test "returns nil for steps without prompts" do
       ctx = %Hotline.Flow.Context{data: %{}}
       assert NoPromptFlow.__prompt__(:silent, ctx) == nil
@@ -100,6 +128,12 @@ defmodule Hotline.FlowTest do
       ctx = %Hotline.Flow.Context{data: %{}}
       keyboard = KeyboardFlow.__keyboard__(:choice, ctx)
       assert [[%{text: "A", callback_data: "a"}, %{text: "B", callback_data: "b"}]] = keyboard
+    end
+
+    test "accepts a module attribute or a function call" do
+      ctx = %Hotline.Flow.Context{data: %{}}
+      assert [[%{text: "Yes"}, %{text: "No"}]] = ExpressionFlow.__keyboard__(:welcome, ctx)
+      assert [[%{text: "OK", callback_data: "ok"}]] = ExpressionFlow.__keyboard__(:call, ctx)
     end
 
     test "returns nil when no keyboard" do

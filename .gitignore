@@ -22,3 +22,7 @@ erl_crash.dump
 # Ignore package tarball (built via "mix hex.build").
 hotline-*.tar
 
+# ChatRegistry data from local runs (contains chat personal data).
+*.dets
+/priv/hotline*
+

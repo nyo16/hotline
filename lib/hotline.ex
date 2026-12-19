@@ -52,10 +52,16 @@ defmodule Hotline do
     Client.request("answerCallbackQuery", Map.new(params), opts)
   end
 
-  @doc "Edit a message's text."
+  @doc """
+  Edit a message's text.
+
+  Returns `{:ok, %Hotline.Types.Message{}}` for chat messages and `{:ok, true}`
+  for inline messages (Telegram returns `true` there).
+  """
   def edit_message_text(params, opts \\ []) do
-    with {:ok, result} <- Client.request("editMessageText", Map.new(params), opts) do
-      {:ok, Types.Message.parse(result)}
+    case Client.request("editMessageText", Map.new(params), opts) do
+      {:ok, result} when is_map(result) -> {:ok, Types.Message.parse(result)}
+      other -> other
     end
   end
 
@@ -69,9 +75,12 @@ defmodule Hotline do
     Client.request("setWebhook", Map.new(params), opts)
   end
 
-  @doc "Delete webhook."
-  def delete_webhook(opts \\ []) do
-    Client.request("deleteWebhook", %{}, opts)
+  @doc "Delete webhook. Same as `delete_webhook(%{}, opts)`."
+  def delete_webhook(opts \\ []), do: delete_webhook(%{}, opts)
+
+  @doc "Delete webhook with params, e.g. `%{drop_pending_updates: true}`."
+  def delete_webhook(params, opts) do
+    Client.request("deleteWebhook", Map.new(params), opts)
   end
 
   @doc "Make a raw API request."

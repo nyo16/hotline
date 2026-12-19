@@ -1,6 +1,9 @@
 defmodule Hotline.BotTest do
   use ExUnit.Case, async: true
 
+  alias Hotline.Flow.Engine
+  alias Hotline.Types.Update
+
   # -- Test bot modules --
 
   defmodule CommandBot do
@@ -125,6 +128,121 @@ defmodule Hotline.BotTest do
     use Hotline.Bot
   end
 
+  defmodule AllTypesBot do
+    use Hotline.Bot
+
+    on :message do
+      send(self(), {:on, :message, chat_id})
+    end
+
+    on :edited_message do
+      send(self(), {:on, :edited_message, chat_id})
+    end
+
+    on :channel_post do
+      send(self(), {:on, :channel_post, chat_id})
+    end
+
+    on :edited_channel_post do
+      send(self(), {:on, :edited_channel_post, chat_id})
+    end
+
+    on :callback_query do
+      send(self(), {:on, :callback_query, chat_id})
+    end
+
+    on :inline_query do
+      send(self(), {:on, :inline_query, chat_id})
+    end
+
+    on :chosen_inline_result do
+      send(self(), {:on, :chosen_inline_result, chat_id})
+    end
+
+    on :shipping_query do
+      send(self(), {:on, :shipping_query, chat_id})
+    end
+
+    on :pre_checkout_query do
+      send(self(), {:on, :pre_checkout_query, chat_id})
+    end
+
+    on :poll do
+      send(self(), {:on, :poll, chat_id})
+    end
+
+    on :poll_answer do
+      send(self(), {:on, :poll_answer, chat_id})
+    end
+
+    on :my_chat_member do
+      send(self(), {:on, :my_chat_member, chat_id})
+    end
+
+    on :chat_member do
+      send(self(), {:on, :chat_member, chat_id})
+    end
+
+    on :chat_join_request do
+      send(self(), {:on, :chat_join_request, chat_id})
+    end
+  end
+
+  # Runs as a GenServer: handlers report to the test via `state.opts[:test_pid]`.
+  defmodule TimerBot do
+    use Hotline.Bot
+
+    on :message do
+      send(state.opts[:test_pid], {:on_message, chat_id})
+    end
+
+    @impl GenServer
+    def handle_info({:tick, ref}, state) do
+      send(state.opts[:test_pid], {:ticked, ref})
+      {:noreply, state}
+    end
+
+    def handle_info(msg, state), do: super(msg, state)
+  end
+
+  defmodule InitBot do
+    use Hotline.Bot
+
+    @impl Hotline.Bot
+    def init_bot(state), do: {:ok, Map.put(state, :greeting, "hello")}
+  end
+
+  defmodule NamedBot do
+    use Hotline.Bot, name: :hotline_bot_test_named_bot
+  end
+
+  defmodule BotTestFlow do
+    use Hotline.Flow
+
+    step(:name, prompt: "What's your name?")
+    step(:confirm, prompt: "Confirm?")
+
+    @impl true
+    def handle_input(:name, %{message: %{text: name}}, _ctx), do: {:next, store: %{name: name}}
+    def handle_input(:confirm, _update, _ctx), do: :done
+
+    @impl true
+    def on_cancel(ctx), do: send(ctx.opts[:test_pid], :flow_cancelled)
+  end
+
+  defmodule FlowBot do
+    use Hotline.Bot, flow_engine: :hotline_bot_test_flow_engine
+
+    command "/cancel" do
+      send(state.opts[:test_pid], {:bot_command, :cancel, chat_id})
+      Engine.cancel_flow(chat_id, state.flow_engine)
+    end
+
+    on :message do
+      send(state.opts[:test_pid], {:bot_message, message.text})
+    end
+  end
+
   # -- Helpers --
 
   defp msg_update(text, chat_id, user_id \\ nil) do
@@ -150,6 +268,13 @@ defmodule Hotline.BotTest do
       edited_message: nil,
       channel_post: nil
     }
+  end
+
+  defp start_bot(module, opts) do
+    opts = Keyword.put_new(opts, :name, :"bot_#{System.unique_integer([:positive])}")
+    {:ok, pid} = module.start_link(opts)
+    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    pid
   end
 
   # -- Compile-time introspection tests --
@@ -423,8 +548,10 @@ defmodule Hotline.BotTest do
     test "init does not store the token in state.opts" do
       name = :"redact_bot_#{System.unique_integer([:positive])}"
 
-      {:ok, pid} =
-        CommandBot.start_link(token: "SUPER-SECRET-TOKEN", name: name, allowed_ids: [1])
+      {{:ok, pid}, _log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          CommandBot.start_link(token: "SUPER-SECRET-TOKEN", name: name, allowed_ids: [1])
+        end)
 
       on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
 
@@ -526,6 +653,20 @@ defmodule Hotline.BotTest do
   # -- allow/1 compile-time validation tests --
 
   describe "allow/1 compile-time validation" do
+    test "rejects `allow nil` without suggesting `allow [nil]`" do
+      error =
+        assert_raise ArgumentError, ~r/got: nil/, fn ->
+          Code.compile_string(~s"""
+          defmodule NilAllowBot#{System.unique_integer([:positive])} do
+            use Hotline.Bot
+            allow nil
+          end
+          """)
+        end
+
+      refute Exception.message(error) =~ "[nil]"
+    end
+
     test "rejects a bare non-list id with a helpful message" do
       assert_raise ArgumentError, ~r/allow\/1 expects a list/, fn ->
         Code.compile_string(~s"""
@@ -551,6 +692,259 @@ defmodule Hotline.BotTest do
     end
   end
 
+  # -- command/2 compile-time validation tests --
+
+  describe "command/2 compile-time validation" do
+    test "raises CompileError for a repeated command" do
+      assert_raise CompileError, ~r/"\/start" conflicts/, fn ->
+        Code.compile_string(~s"""
+        defmodule DupCommandBot#{System.unique_integer([:positive])} do
+          use Hotline.Bot
+          command "/start" do :ok end
+          command "/start" do :ok end
+        end
+        """)
+      end
+    end
+
+    test "raises CompileError for commands that map to the same handler" do
+      assert_raise CompileError, ~r/"\/foo_bar" conflicts with .*"\/foo-bar"/, fn ->
+        Code.compile_string(~s"""
+        defmodule CollidingCommandBot#{System.unique_integer([:positive])} do
+          use Hotline.Bot
+          command "/foo-bar" do :ok end
+          command "/foo_bar" do :ok end
+        end
+        """)
+      end
+    end
+
+    # Elixir 1.20+ type-checks the code generated into the user's module; handler
+    # bodies that return something other than {:noreply, state} must not warn.
+    test "handler bodies with arbitrary return types compile without warnings" do
+      output =
+        ExUnit.CaptureIO.capture_io(:stderr, fn ->
+          Code.compile_string(~s"""
+          defmodule NoWarningBot#{System.unique_integer([:positive])} do
+            use Hotline.Bot
+            command "/start" do send(self(), {:command, chat_id}) end
+            on :message do send(self(), {:message, message}) end
+          end
+          """)
+        end)
+
+      assert output == ""
+    end
+  end
+
+  # -- GenServer paths --
+
+  describe "GenServer paths" do
+    test "auto-detects chat_id from the first message only" do
+      pid = start_bot(CommandBot, [])
+      assert :sys.get_state(pid).chat_id == nil
+
+      send(pid, {:hotline_update, msg_update("hi", 77)})
+      assert :sys.get_state(pid).chat_id == 77
+
+      send(pid, {:hotline_update, msg_update("hi", 88)})
+      assert :sys.get_state(pid).chat_id == 77
+    end
+
+    test "runs init_bot/1 during init" do
+      pid = start_bot(InitBot, chat_id: 5)
+      assert %{greeting: "hello", chat_id: 5} = :sys.get_state(pid)
+    end
+
+    test "`use Hotline.Bot, name:` registers the process under that name" do
+      {:ok, pid} = NamedBot.start_link(name: :ignored_name)
+      on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+
+      assert Process.whereis(:hotline_bot_test_named_bot) == pid
+      assert Process.whereis(:ignored_name) == nil
+    end
+
+    test "warns that a :token option is ignored" do
+      {_pid, log} =
+        ExUnit.CaptureLog.with_log(fn -> start_bot(CommandBot, token: "SECRET-TOKEN") end)
+
+      assert log =~ ":token option is ignored"
+      refute log =~ "SECRET-TOKEN"
+    end
+
+    test "an overridden handle_info/2 handles its own messages and still handles updates" do
+      pid = start_bot(TimerBot, test_pid: self())
+      ref = make_ref()
+
+      send(pid, {:tick, ref})
+      assert_receive {:ticked, ^ref}
+
+      send(pid, {:hotline_update, msg_update("hello", 42)})
+      assert_receive {:on_message, 42}
+    end
+  end
+
+  # -- All update types under an allow-list --
+
+  # Raw Telegram payloads, parsed through the real Update struct so parsed types
+  # are atom-keyed and the raw ones stay string-keyed. Returns {update, chat_id}.
+  defp typed_update(type, sender) do
+    user = %{"id" => sender, "is_bot" => false, "first_name" => "U"}
+    chat = %{"id" => 900, "type" => "group"}
+
+    {payload, chat_id} = typed_payload(type, sender, user, chat)
+
+    {Update.parse(%{"update_id" => 1, type => payload}), chat_id}
+  end
+
+  defp typed_payload(type, _sender, user, chat) when type in ["message", "edited_message"],
+    do: {%{"message_id" => 1, "date" => 0, "chat" => chat, "from" => user, "text" => "hi"}, 900}
+
+  defp typed_payload(type, sender, _user, chat)
+       when type in ["channel_post", "edited_channel_post"],
+       do: {%{"message_id" => 1, "date" => 0, "chat" => %{chat | "id" => sender}}, sender}
+
+  defp typed_payload("callback_query", _sender, user, chat),
+    do: {%{"id" => "cb", "from" => user, "message" => %{"message_id" => 1, "chat" => chat}}, 900}
+
+  defp typed_payload("inline_query", _sender, user, _chat),
+    do: {%{"id" => "iq", "from" => user, "query" => "q", "offset" => ""}, nil}
+
+  defp typed_payload("chosen_inline_result", _sender, user, _chat),
+    do: {%{"result_id" => "r", "from" => user, "query" => "q"}, nil}
+
+  defp typed_payload("shipping_query", _sender, user, _chat),
+    do: {%{"id" => "sq", "from" => user, "invoice_payload" => "p"}, nil}
+
+  defp typed_payload("pre_checkout_query", _sender, user, _chat),
+    do: {%{"id" => "pq", "from" => user, "currency" => "EUR", "total_amount" => 1}, nil}
+
+  defp typed_payload("poll", _sender, _user, _chat),
+    do: {%{"id" => "poll", "question" => "?", "options" => []}, nil}
+
+  defp typed_payload("poll_answer", _sender, user, _chat),
+    do: {%{"poll_id" => "poll", "user" => user, "option_ids" => [0]}, nil}
+
+  defp typed_payload(type, _sender, user, chat) when type in ["my_chat_member", "chat_member"],
+    do: {%{"chat" => chat, "from" => user, "date" => 0}, 900}
+
+  defp typed_payload("chat_join_request", sender, user, chat),
+    do: {%{"chat" => chat, "from" => user, "user_chat_id" => sender, "date" => 0}, 900}
+
+  defp bot_state(allowed_ids),
+    do: %{chat_id: nil, allowed_ids: allowed_ids, flow_engine: nil, opts: []}
+
+  describe "allow-list over every update type" do
+    for type <- ~w(message edited_message channel_post edited_channel_post callback_query
+                   inline_query chosen_inline_result shipping_query pre_checkout_query
+                   poll_answer my_chat_member chat_member chat_join_request) do
+      test "#{type}: allowed sender is dispatched, disallowed sender is rejected" do
+        type = unquote(type)
+        type_atom = String.to_existing_atom(type)
+
+        {update, chat_id} = typed_update(type, 111)
+        state = bot_state([111])
+        assert {:noreply, _} = AllTypesBot.handle_info({:hotline_update, update}, state)
+        assert_received {:on, ^type_atom, ^chat_id}
+
+        {update, _chat_id} = typed_update(type, 999)
+        assert {:noreply, ^state} = AllTypesBot.handle_info({:hotline_update, update}, state)
+        refute_received {:on, _, _}
+      end
+    end
+
+    test "poll has no sender: dispatched under allow-all, rejected under an allow-list" do
+      {update, nil} = typed_update("poll", 111)
+
+      assert {:noreply, _} = AllTypesBot.handle_info({:hotline_update, update}, bot_state(nil))
+      assert_received {:on, :poll, nil}
+
+      AllTypesBot.handle_info({:hotline_update, update}, bot_state([111]))
+      refute_received {:on, :poll, _}
+    end
+
+    test "poll_answer from an anonymous voter_chat uses the chat id as sender" do
+      update =
+        Update.parse(%{
+          "update_id" => 1,
+          "poll_answer" => %{
+            "poll_id" => "p",
+            "voter_chat" => %{"id" => -100},
+            "option_ids" => []
+          }
+        })
+
+      assert -100 == Hotline.Bot.extract_sender_id(update)
+    end
+  end
+
+  # -- flow_engine routing --
+
+  describe "flow_engine routing" do
+    setup do
+      test_pid = self()
+
+      sender = fn params, _opts ->
+        send(test_pid, {:sent, params})
+        {:ok, %{}}
+      end
+
+      answer_callback = fn _params, _opts -> {:ok, %{}} end
+
+      {:ok, engine} =
+        Engine.start_link(
+          sender: sender,
+          answer_callback: answer_callback,
+          name: :hotline_bot_test_flow_engine
+        )
+
+      on_exit(fn -> if Process.alive?(engine), do: GenServer.stop(engine) end)
+      :ok
+    end
+
+    test "an active flow consumes updates; the bot still handles /cancel" do
+      bot = start_bot(FlowBot, test_pid: self())
+
+      :ok =
+        Engine.start_flow(
+          42,
+          BotTestFlow,
+          %{test_pid: self()},
+          :hotline_bot_test_flow_engine
+        )
+
+      assert_receive {:sent, %{chat_id: 42, text: "What's your name?"}}
+
+      send(bot, {:hotline_update, msg_update("Alice", 42)})
+      assert_receive {:sent, %{chat_id: 42, text: "Confirm?"}}
+      :sys.get_state(bot)
+      refute_received {:bot_message, _}
+
+      send(bot, {:hotline_update, msg_update("/cancel", 42)})
+      assert_receive {:bot_command, :cancel, 42}
+      assert_receive :flow_cancelled
+
+      send(bot, {:hotline_update, msg_update("after", 42)})
+      assert_receive {:bot_message, "after"}
+    end
+
+    test "chats without a flow go to the bot's handlers" do
+      bot = start_bot(FlowBot, test_pid: self())
+
+      send(bot, {:hotline_update, msg_update("hello", 43)})
+      assert_receive {:bot_message, "hello"}
+      refute_received {:sent, _}
+    end
+
+    test "the :flow_engine init opt overrides the use option" do
+      pid = start_bot(FlowBot, test_pid: self(), flow_engine: :other_engine)
+      assert :sys.get_state(pid).flow_engine == :other_engine
+
+      pid = start_bot(CommandBot, [])
+      assert :sys.get_state(pid).flow_engine == nil
+    end
+  end
+
   # -- parse_command tests --
 
   describe "parse_command" do
@@ -568,6 +962,11 @@ defmodule Hotline.BotTest do
 
     test "strips @botname with args" do
       assert {"/echo", "hello"} = Hotline.Bot.parse_command("/echo@mybot hello")
+    end
+
+    test "splits on the first run of any whitespace" do
+      assert {"/echo", "hi there"} = Hotline.Bot.parse_command("/echo\nhi there")
+      assert {"/echo", "hi"} = Hotline.Bot.parse_command("/echo \t hi")
     end
   end
 
@@ -587,6 +986,11 @@ defmodule Hotline.BotTest do
 
     test "extracts from edited_message" do
       assert 42 = Hotline.Bot.extract_chat_id(%{edited_message: %{chat: %{id: 42}}})
+    end
+
+    test "extracts from string-keyed chat member updates" do
+      assert 42 = Hotline.Bot.extract_chat_id(%{chat_member: %{"chat" => %{"id" => 42}}})
+      assert 42 = Hotline.Bot.extract_chat_id(%{chat_join_request: %{"chat" => %{"id" => 42}}})
     end
 
     test "returns nil for unknown" do
