@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
 ### Breaking
 
 - **License:** Hotline is licensed under Apache-2.0, matching the `LICENSE` file shipped in every release. Earlier package metadata and the README said MIT by mistake.
