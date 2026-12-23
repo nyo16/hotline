@@ -1,7 +1,7 @@
 defmodule Hotline.MixProject do
   use Mix.Project
 
-  @version "0.3.0"
+  @version "0.3.1"
   @source_url "https://github.com/nyo16/hotline"
 
   def project do
@@ -32,7 +32,7 @@ defmodule Hotline.MixProject do
     [
       # 0.7.2+ accepts string multipart field names; 0.x minors are breaking.
       {:req, "~> 0.7.5"},
-      {:plug, "~> 1.16"},
+      {:plug, "~> 1.21"},
       {:phoenix_pubsub, "~> 2.1"},
       {:mime, "~> 2.0"},
       {:broadway, "~> 1.0", optional: true},
