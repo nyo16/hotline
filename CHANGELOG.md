@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-23
+
+### Security
+
+- Require Plug 1.21.0 or later to prevent other local users from reading temporary uploads ([CVE-2026-155471](https://cna.erlef.org/cves/CVE-2026-155471.html)). `Hotline.Webhook` parses only JSON and keeps its existing 1,000,000-byte limit.
+
 ## [0.3.0] - 2026-12-19
 
 ### Breaking
